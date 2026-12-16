@@ -1,0 +1,10 @@
+# Code owners are automatically requested for review, and (with the branch ruleset) their
+# approval is REQUIRED. Replace the handle with your GitHub team once the team exists.
+# Security-sensitive paths are owned by a smaller group so that two sets of eyes always look at them.
+
+*                          @terrymanzi
+/bootstrap/                @terrymanzi
+/modules/                  @terrymanzi
+/environments/prod/        @terrymanzi
+/.github/                  @terrymanzi
+/k8s/overlays/prod/        @terrymanzi

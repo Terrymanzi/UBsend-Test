@@ -1,0 +1,58 @@
+# Zero-trust inside the cluster: deny everything, then allow only what is needed.
+# (Enforced by Cilium, see modules/aks.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: ubsend-web
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-web-traffic
+  namespace: ubsend-web
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ubsend-web
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Only the managed ingress controller may talk to the pods.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: app-routing-system
+      ports:
+        - { protocol: TCP, port: 8080 }
+    # Managed Prometheus agent (scrapes /metrics).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: TCP, port: 8080 }
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # SQL (private endpoint inside the VNet)
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+      ports:
+        - { protocol: TCP, port: 1433 }
+    # HTTPS: Entra ID token exchange, Key Vault, telemetry. The hub firewall then
+    # restricts this to an FQDN allow-list, so 0.0.0.0/0 here is not "open internet".
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - { protocol: TCP, port: 443 }

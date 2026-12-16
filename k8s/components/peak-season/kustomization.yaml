@@ -1,0 +1,16 @@
+# Pre-scale for the KNOWN November/December peak instead of waiting for reactive autoscaling.
+# Enable in late October by adding `../../components/peak-season` to the prod overlay's
+# `components:` list (a normal reviewed PR); remove it in January.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: ubsend-web
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 12
+      - op: replace
+        path: /spec/maxReplicas
+        value: 40

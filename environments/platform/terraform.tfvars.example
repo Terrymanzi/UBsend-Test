@@ -1,0 +1,13 @@
+subscription_id = "00000000-0000-0000-0000-000000000000" # platform subscription
+acr_name        = "acrubsendneu01"
+
+# Replace "*" with the partners' real source IPs once UBsend provides them.
+sftp_allowed_source_ips = ["*"]
+
+# Paste the `principal_ids` output of the bootstrap stack:
+principal_ids = {
+  build     = "<object id>"
+  plan      = "<object id>"
+  terraform = { platform = "<object id>", test = "<object id>", prod = "<object id>" }
+  deploy    = { test = "<object id>", prod = "<object id>" }
+}

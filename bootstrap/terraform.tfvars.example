@@ -1,0 +1,8 @@
+subscription_ids = {
+  platform = "00000000-0000-0000-0000-000000000001"
+  test     = "00000000-0000-0000-0000-000000000002"
+  prod     = "00000000-0000-0000-0000-000000000003"
+}
+
+github_repository          = "your-github-user-or-org/ubsend-platform"
+state_storage_account_name = "stubsendtfstate01" # globally unique, 3-24 lowercase letters/digits

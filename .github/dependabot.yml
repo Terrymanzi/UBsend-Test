@@ -1,0 +1,16 @@
+# Keeps dependencies patched automatically - this IS the "patching" process for build-time
+# supply chain (base images, actions, providers). Each update arrives as a normal reviewed PR.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directory: /app
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directory: /app/sftp
+    schedule: { interval: weekly }
+  - package-ecosystem: terraform
+    directories: ["/bootstrap", "/environments/platform", "/environments/test", "/environments/prod"]
+    schedule: { interval: weekly }

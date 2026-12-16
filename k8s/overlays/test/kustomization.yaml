@@ -1,0 +1,80 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - ../../sftp
+
+
+# Pinned by the pipeline with `kustomize edit set image ...@sha256:<digest>`.
+images:
+  - name: ubsend-web
+    newName: REPLACED-BY-PIPELINE
+  - name: ubsend-sftp
+    newName: REPLACED-BY-PIPELINE
+  - name: ubsend-batch
+    newName: REPLACED-BY-PIPELINE
+
+# Non-secret settings. Changing a value changes the generated name -> pods roll automatically.
+configMapGenerator:
+  - name: ubsend-web-config
+    namespace: ubsend-web
+    literals:
+      - ASPNETCORE_ENVIRONMENT=Test
+      - Database__Server=REPLACE-with-terraform-output-sql_server_fqdn
+      - Database__Name=ubsend
+      - Database__Authentication=ActiveDirectoryManagedIdentity
+      - Database__ManagedIdentityClientId=REPLACE-with-web-client-id
+      - Secrets__Path=/mnt/secrets
+  - name: ubsend-batch-config
+    namespace: ubsend-sftp
+    literals:
+      - Database__Server=REPLACE-with-terraform-output-sql_server_fqdn
+      - Database__Name=ubsend
+      - Database__Authentication=ActiveDirectoryManagedIdentity
+      - Database__ManagedIdentityClientId=REPLACE-with-batch-client-id
+      - Batch__InputPath=/data
+  # Partner logins: `username:uid:public-key` lines, migrated from the old SFTP VM.
+  - name: sftp-users
+    namespace: ubsend-sftp
+    files:
+      - users.conf
+
+patches:
+  - target: { kind: HorizontalPodAutoscaler, name: ubsend-web }
+    patch: |-
+      - { op: replace, path: /spec/minReplicas, value: 3 }
+      - { op: replace, path: /spec/maxReplicas, value: 8 }
+  - target: { kind: ServiceAccount, name: ubsend-web }
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/azure.workload.identity~1client-id
+        value: REPLACE-with-web-client-id
+  - target: { kind: ServiceAccount, name: ubsend-sftp }
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/azure.workload.identity~1client-id
+        value: REPLACE-with-sftp-client-id
+  - target: { kind: ServiceAccount, name: ubsend-batch }
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/azure.workload.identity~1client-id
+        value: REPLACE-with-batch-client-id
+  - target: { kind: SecretProviderClass, name: ubsend-web-kv }
+    patch: |-
+      - { op: replace, path: /spec/parameters/clientID, value: REPLACE-with-web-client-id }
+      - { op: replace, path: /spec/parameters/keyvaultName, value: REPLACE-with-key-vault-name }
+      - { op: replace, path: /spec/parameters/tenantId, value: REPLACE-with-tenant-id }
+  - target: { kind: SecretProviderClass, name: ubsend-sftp-kv }
+    patch: |-
+      - { op: replace, path: /spec/parameters/clientID, value: REPLACE-with-sftp-client-id }
+      - { op: replace, path: /spec/parameters/keyvaultName, value: REPLACE-with-key-vault-name }
+      - { op: replace, path: /spec/parameters/tenantId, value: REPLACE-with-tenant-id }
+  - target: { kind: Ingress, name: ubsend-web }
+    patch: |-
+      - { op: replace, path: /spec/rules/0/host, value: test.ubsend.example }
+  - target: { kind: Service, name: ubsend-sftp }
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/service.beta.kubernetes.io~1azure-load-balancer-ipv4
+        value: 10.20.0.251 # = terraform output sftp_ilb_ip

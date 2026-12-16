@@ -1,0 +1,14 @@
+subscription_id          = "00000000-0000-0000-0000-000000000000" # prod subscription
+platform_subscription_id = "00000000-0000-0000-0000-000000000000"
+state = {
+  resource_group_name  = "rg-ubsend-tfstate"
+  storage_account_name = "<state_storage_account_name>"
+}
+name_suffix         = "neu01"
+deploy_principal_id = "<object id of id-gh-deploy-prod>"
+terraform_principal_id = "<object id of id-gh-terraform-prod>"
+sql_admin_group     = { name = "sg-ubsend-sql-admins", object_id = "<group object id>" }
+alert_emails        = ["oncall@ubsend.example"]
+
+# First apply only (certificate not in Key Vault yet):
+# web_entry_enabled = false

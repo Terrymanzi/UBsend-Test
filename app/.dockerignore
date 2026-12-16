@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+**/.git
+**/.vs
+**/.vscode
+**/node_modules
+**/*.user
+**/appsettings.*.local.json
+**/.env
+**/.env.*
+**/secrets*
+Dockerfile
+.dockerignore

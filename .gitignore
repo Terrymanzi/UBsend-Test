@@ -1,0 +1,30 @@
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+*.tfvars
+!*.tfvars.example
+backend.hcl
+# keep the provider lock file: it pins provider hashes for reproducible, supply-chain-safe runs
+!.terraform.lock.hcl
+
+# Secrets must never be committed (the pipeline also scans for them)
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.drawio.bkp
+*.drawio.dtmp

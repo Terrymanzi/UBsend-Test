@@ -1,0 +1,23 @@
+# Traffic path: Internet -> WAF (App Gateway, TLS ends here) -> this internal ingress -> pods.
+# The ingress controller sits behind an INTERNAL load balancer, so it has no public address:
+# the WAF cannot be bypassed.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ubsend-web
+  namespace: ubsend-web
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 25m
+spec:
+  ingressClassName: ubsend-internal # created by ingress-controller.yaml in each overlay
+  rules:
+    - host: REPLACED-BY-OVERLAY
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ubsend-web
+                port:
+                  name: http

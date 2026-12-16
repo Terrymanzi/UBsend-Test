@@ -1,0 +1,186 @@
+name: app-ci-cd
+
+# validate -> build ONCE -> deploy to test -> (manual approval) -> deploy the SAME digest to production
+#
+# No cloud credentials are stored anywhere: every Azure login uses GitHub's OIDC token,
+# exchanged for a short-lived Azure token by a federated identity (see bootstrap/main.tf).
+# GitHub *variables* hold only identifiers (client/tenant/subscription IDs), which are not secrets.
+
+on:
+  pull_request:
+    # No path filter on purpose: these checks are REQUIRED by the branch ruleset, and a filtered
+    # workflow would never report a status for unrelated PRs, blocking them forever.
+  push:
+    branches: [main]
+    paths: ["app/**", "k8s/**", ".github/workflows/app-ci-cd.yml", ".github/workflows/_deploy.yml"]
+
+permissions:
+  contents: read # least privilege by default; jobs add what they need
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # never cancel a running deploy
+
+env:
+  REGISTRY: ${{ vars.ACR_LOGIN_SERVER }}
+
+jobs:
+  # ---------------------------------------------------------------- 1. validate
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # secret scanning needs history
+
+      - name: Secret scan (nothing sensitive in code or history)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lint Dockerfiles
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/sftp/Dockerfile
+
+      - name: Render and schema-check Kubernetes manifests (both environments)
+        run: |
+          set -euo pipefail
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          for env in test prod; do
+            kustomize build "k8s/overlays/$env"        | ./kubeconform -strict -ignore-missing-schemas -kubernetes-version 1.31.0 -summary -
+            kustomize build "k8s/cluster/overlays/$env" | ./kubeconform -strict -ignore-missing-schemas -kubernetes-version 1.31.0 -summary -
+          done
+
+      - name: Misconfiguration scan (Dockerfiles, Kubernetes, Terraform)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          skip-dirs: bootstrap,modules,environments # Terraform is scanned in infra.yml
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+      - uses: actions/setup-dotnet@v4
+        if: hashFiles('app/src/**/*.csproj') != ''
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore, build, unit-test
+        if: hashFiles('app/src/**/*.csproj') != ''
+        run: |
+          dotnet restore app/src
+          dotnet build app/src --no-restore -c Release
+          dotnet test  app/src --no-build   -c Release
+
+  # ------------------------------------------------------------------ 2. build once
+  build:
+    name: build and scan image (once)
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # request the OIDC token
+      attestations: write
+    outputs:
+      web_digest: ${{ steps.web.outputs.digest }}
+      sftp_digest: ${{ steps.sftp.outputs.digest }}
+      batch_digest: ${{ steps.batch.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID_BUILD }} # identity that can ONLY push images, ONLY from main
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_PLATFORM_SUBSCRIPTION_ID }}
+
+      - name: Registry login
+        run: az acr login --name "${REGISTRY%%.*}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push web image
+        id: web
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          file: app/Dockerfile
+          push: true
+          tags: ${{ env.REGISTRY }}/ubsend-web:${{ github.sha }} # SHA tag = traceable to the commit
+          provenance: true
+          sbom: true
+
+      - name: Build and push SFTP image
+        id: sftp
+        uses: docker/build-push-action@v6
+        with:
+          context: app/sftp
+          push: true
+          tags: ${{ env.REGISTRY }}/ubsend-sftp:${{ github.sha }}
+          provenance: true
+          sbom: true
+
+      # Same pattern once the batch job is containerised (app/batch/Dockerfile).
+      - name: Build and push batch image
+        id: batch
+        if: hashFiles('app/batch/Dockerfile') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: app/batch
+          push: true
+          tags: ${{ env.REGISTRY }}/ubsend-batch:${{ github.sha }}
+          provenance: true
+          sbom: true
+
+      - name: Vulnerability scan of the exact image that will be deployed
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/ubsend-web@${{ steps.web.outputs.digest }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1" # a vulnerable image never reaches test or prod
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/ubsend-web
+          subject-digest: ${{ steps.web.outputs.digest }}
+          push-to-registry: true
+
+  # ------------------------------------------------------------------ 3. test
+  deploy-test:
+    name: deploy to test
+    needs: build
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: test
+      registry: ${{ vars.ACR_LOGIN_SERVER }}
+      web_digest: ${{ needs.build.outputs.web_digest }}
+      sftp_digest: ${{ needs.build.outputs.sftp_digest }}
+      batch_digest: ${{ needs.build.outputs.batch_digest }}
+    permissions:
+      contents: read
+      id-token: write
+
+  # ------------------------------------------------------------------ 4. production
+  # The `production` GitHub environment has REQUIRED REVIEWERS: this job waits for a human
+  # approval. It deploys the identical digests that just passed in test - nothing is rebuilt.
+  deploy-prod:
+    name: deploy to production (after approval)
+    needs: [build, deploy-test]
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: production
+      registry: ${{ vars.ACR_LOGIN_SERVER }}
+      web_digest: ${{ needs.build.outputs.web_digest }}
+      sftp_digest: ${{ needs.build.outputs.sftp_digest }}
+      batch_digest: ${{ needs.build.outputs.batch_digest }}
+    permissions:
+      contents: read
+      id-token: write

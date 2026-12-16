@@ -1,0 +1,79 @@
+name: _terraform-apply (reusable)
+
+# Plans and applies ONE stack, then applies the cluster-scoped Kubernetes layer.
+# The `environment` carries the approval rule and is what the Azure federated credential trusts.
+#
+# Per-environment GitHub variables (none secret): AZURE_CLIENT_ID (= id-gh-terraform-<stack>),
+# AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, TFSTATE_RESOURCE_GROUP, TFSTATE_STORAGE_ACCOUNT, TFVARS_<STACK>.
+
+on:
+  workflow_call:
+    inputs:
+      stack: { type: string, required: true }
+      environment: { type: string, required: true }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: tf-${{ inputs.stack }}
+      cancel-in-progress: false
+    env:
+      TF_IN_AUTOMATION: "true"
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TFVARS: ${{ vars[format('TFVARS_{0}', inputs.stack)] }} # passed via env, never interpolated into a shell line
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Init
+        working-directory: environments/${{ inputs.stack }}
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate-${{ inputs.stack }}" \
+            -backend-config="key=${{ inputs.stack }}.tfstate"
+
+      - name: Plan (saved, so exactly this plan is applied)
+        working-directory: environments/${{ inputs.stack }}
+        run: |
+          printf '%s' "$TFVARS" > terraform.tfvars
+          terraform plan -input=false -no-color -lock-timeout=10m -out=tfplan
+
+      - name: Apply
+        working-directory: environments/${{ inputs.stack }}
+        run: terraform apply -input=false -auto-approve tfplan
+
+      # Namespaces, storage class and the ingress controller are cluster-scoped, so the infra
+      # identity (cluster-admin on THIS cluster only) applies them; the app pipeline cannot.
+      - name: Azure login (OIDC) for kubectl
+        if: inputs.stack != 'platform'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Apply cluster-scoped Kubernetes objects
+        if: inputs.stack != 'platform'
+        run: |
+          set -euo pipefail
+          kustomize build "k8s/cluster/overlays/${{ inputs.stack }}" > "$RUNNER_TEMP/cluster.yaml"
+          OUT=$(terraform -chdir="environments/${{ inputs.stack }}" output -json environment)
+          az aks command invoke \
+            --resource-group "$(jq -r .resource_group_name <<<"$OUT")" \
+            --name "$(jq -r .aks_name <<<"$OUT")" \
+            --command "kubectl apply -f cluster.yaml" \
+            --file "$RUNNER_TEMP/cluster.yaml"

@@ -1,0 +1,16 @@
+# Files must survive pod/node/zone loss: zone-redundant premium Azure Files over NFS (POSIX
+# permissions are needed for the sshd chroot). Retain = deleting the claim never deletes partner files.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ubsend-files-nfs
+provisioner: file.csi.azure.com
+parameters:
+  protocol: nfs
+  skuName: Premium_ZRS
+  networkEndpointType: privateEndpoint # storage account is reachable only inside the VNet
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: Immediate
+mountOptions:
+  - nconnect=4

@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ubsend-web
+  namespace: ubsend-web
+  labels:
+    app.kubernetes.io/name: ubsend-web
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ubsend-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# ---------------------------------------------------------------------------
+# Scaling to 5x traffic: THREE layers, each reacting at a different speed.
+#   1. This HPA adds pods within ~30 s when CPU rises.
+#   2. The AKS cluster autoscaler adds nodes (~2-4 min) when pods cannot be placed.
+#   3. For the KNOWN peak (Nov/Dec) we do not wait for reactive scaling: the
+#      `peak-season` component raises the floor in October (see k8s/components/).
+# Capacity assumption (to be confirmed by a load test): ~6 pods at normal load (2 per zone) -> ~30 at 5x.
+# ---------------------------------------------------------------------------
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ubsend-web
+  namespace: ubsend-web
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ubsend-web
+  minReplicas: 3 # overridden per environment
+  maxReplicas: 6 # overridden per environment
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60 # leaves headroom for the ~minutes it takes new nodes to arrive
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0 # react immediately to a surge
+      policies:
+        - type: Percent
+          value: 100 # at most double every 30 s
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300 # avoid flapping after a short spike
+      policies:
+        - type: Percent
+          value: 20
+          periodSeconds: 60
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ubsend-web
+  namespace: ubsend-web
+spec:
+  maxUnavailable: 1 # node upgrades / drains never remove more than one web pod at a time
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ubsend-web

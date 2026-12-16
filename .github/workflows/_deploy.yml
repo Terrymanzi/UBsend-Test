@@ -1,0 +1,83 @@
+name: _deploy (reusable)
+
+# Deploys already-built image DIGESTS to one environment. Used for both test and production,
+# so the deployment logic is identical and only the environment (identity, cluster) differs.
+#
+# Per-environment GitHub *variables* (Settings > Environments > <env> > Variables), none secret:
+#   AZURE_CLIENT_ID  AZURE_TENANT_ID  AZURE_SUBSCRIPTION_ID  RESOURCE_GROUP  AKS_NAME  APP_HOSTNAME
+# The environment is also what the Azure federated credential trusts (subject ...:environment:<env>),
+# so only a job that passed that environment's protection rules can obtain a token.
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      registry: { type: string, required: true }
+      web_digest: { type: string, required: true }
+      sftp_digest: { type: string, required: true }
+      batch_digest: { type: string, required: false, default: "" }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }} # approvals/reviewers are enforced here
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false # two deploys to one environment never overlap
+    env:
+      OVERLAY: k8s/overlays/${{ inputs.environment == 'production' && 'prod' || inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }} # deploy identity: can only deploy into this cluster's app namespaces
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Pin the exact image digests
+        working-directory: ${{ env.OVERLAY }}
+        run: |
+          kustomize edit set image \
+            ubsend-web=${{ inputs.registry }}/ubsend-web@${{ inputs.web_digest }} \
+            ubsend-sftp=${{ inputs.registry }}/ubsend-sftp@${{ inputs.sftp_digest }}
+          if [ -n "${{ inputs.batch_digest }}" ]; then
+            kustomize edit set image ubsend-batch=${{ inputs.registry }}/ubsend-batch@${{ inputs.batch_digest }}
+          fi
+          kustomize build . > "$RUNNER_TEMP/rendered.yaml"
+
+      # The API server is private. `az aks command invoke` runs kubectl through the Azure control
+      # plane, authorised by the Azure RBAC of the identity above - no network path or kubeconfig needed.
+      - name: Apply
+        run: |
+          az aks command invoke \
+            --resource-group "${{ vars.RESOURCE_GROUP }}" --name "${{ vars.AKS_NAME }}" \
+            --command "kubectl apply -f rendered.yaml" \
+            --file "$RUNNER_TEMP/rendered.yaml"
+
+      - name: Wait for the rollout (readiness probes gate this)
+        run: |
+          az aks command invoke \
+            --resource-group "${{ vars.RESOURCE_GROUP }}" --name "${{ vars.AKS_NAME }}" \
+            --command "kubectl -n ubsend-web rollout status deployment/ubsend-web --timeout=300s"
+
+      - name: Smoke test through the public entry (WAF -> ingress -> pod -> database)
+        run: |
+          for _ in $(seq 1 20); do
+            if curl -fsS --max-time 10 "https://${{ vars.APP_HOSTNAME }}/healthz/ready"; then exit 0; fi
+            sleep 15
+          done
+          echo "Smoke test failed" >&2; exit 1
+
+      # Automatic rollback: if anything above failed, return to the previous ReplicaSet.
+      - name: Roll back on failure
+        if: failure()
+        run: |
+          az aks command invoke \
+            --resource-group "${{ vars.RESOURCE_GROUP }}" --name "${{ vars.AKS_NAME }}" \
+            --command "kubectl -n ubsend-web rollout undo deployment/ubsend-web"

@@ -1,0 +1,108 @@
+name: infra
+
+# Infrastructure changes go through the same review gate as code:
+#   pull request -> fmt/validate/plan with a READ-ONLY identity, plan shown to the reviewer
+#   merge to main -> apply platform -> test -> prod, each behind its own GitHub environment
+#                   (infra-prod requires reviewers). The cluster-scoped k8s layer is applied after each.
+# Credentials: OIDC only. State access: Entra ID only (the state account has shared keys disabled).
+
+on:
+  pull_request:
+    # No path filter on purpose: these checks are REQUIRED by the branch ruleset, and a filtered
+    # workflow would never report a status for unrelated PRs, blocking them forever.
+  push:
+    branches: [main]
+    paths: ["modules/**", "environments/**", "k8s/cluster/**", ".github/workflows/infra.yml"]
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: read
+
+concurrency:
+  group: infra-${{ github.ref }}
+  cancel-in-progress: false # never cancel a running apply: it can corrupt state
+
+env:
+  TF_IN_AUTOMATION: "true"
+  ARM_USE_OIDC: "true" # azurerm provider + azurerm backend both authenticate with the GitHub OIDC token
+  ARM_USE_AZUREAD: "true"
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+
+jobs:
+  # --------------------------------------------------------------- pull request
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [platform, test, prod]
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID_PLAN }} # read-only identity
+      ARM_SUBSCRIPTION_ID: ${{ fromJSON(vars.AZURE_SUBSCRIPTION_IDS)[matrix.stack] }}
+      TFVARS: ${{ vars[format('TFVARS_{0}', matrix.stack)] }}
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Format check
+        run: terraform fmt -check -recursive ../..
+
+      - name: Init (remote state, Entra auth)
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate-${{ matrix.stack }}" \
+            -backend-config="key=${{ matrix.stack }}.tfstate"
+
+      - name: Validate
+        run: terraform validate
+
+      # Report-only at first: accepted exceptions are listed in .trivyignore with a reason.
+      # Flip exit-code to "1" once the baseline is clean so new misconfigurations block merges.
+      - name: Terraform misconfiguration scan
+        if: matrix.stack == 'platform'
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      - name: Plan
+        run: |
+          printf '%s' "$TFVARS" > terraform.tfvars
+          terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
+          { echo '### Plan: ${{ matrix.stack }}'; echo '```'; terraform show -no-color tfplan; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------- merge
+  apply-platform:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/_terraform-apply.yml
+    with:
+      stack: platform
+      environment: infra-platform
+    permissions: { contents: read, id-token: write }
+
+  apply-test:
+    needs: apply-platform
+    uses: ./.github/workflows/_terraform-apply.yml
+    with:
+      stack: test
+      environment: infra-test
+    permissions: { contents: read, id-token: write }
+
+  apply-prod:
+    needs: apply-test # prod is only changed after the same change worked in test
+    uses: ./.github/workflows/_terraform-apply.yml
+    with:
+      stack: prod
+      environment: infra-prod # required reviewers configured on this environment
+    permissions: { contents: read, id-token: write }

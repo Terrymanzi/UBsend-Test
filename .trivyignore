@@ -1,0 +1,13 @@
+# Accepted security exceptions. Every entry needs a reason and an owner-visible justification.
+# Review this file in every quarterly security review; delete entries when the cause is gone.
+
+# sshd must start as root to chroot() each partner into their own directory and then drops
+# privileges per session (privilege separation). A non-root sshd cannot chroot.
+# Compensating controls: key-only auth, no shell (internal-sftp), all capabilities dropped except
+# the 7 needed, allowPrivilegeEscalation=false, NetworkPolicy allows only the hub firewall subnet,
+# seccomp RuntimeDefault, dedicated namespace and node-independent storage.
+DS-0002
+
+# The SFTP entrypoint writes host keys and per-partner authorized_keys under /etc/ssh at start-up.
+# Next step: render these into an emptyDir and run `sshd -f` from a read-only image.
+KSV-0014

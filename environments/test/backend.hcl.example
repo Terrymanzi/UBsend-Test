@@ -1,0 +1,4 @@
+resource_group_name  = "rg-ubsend-tfstate"
+storage_account_name = "<state_storage_account_name>"
+container_name       = "tfstate-test"
+key                  = "test.tfstate"

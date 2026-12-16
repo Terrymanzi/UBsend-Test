@@ -1,0 +1,5 @@
+# terraform init -backend-config=backend.hcl   (values come from `terraform output state` in bootstrap/)
+resource_group_name  = "rg-ubsend-tfstate"
+storage_account_name = "<state_storage_account_name>"
+container_name       = "tfstate-platform"
+key                  = "platform.tfstate"

@@ -1,0 +1,70 @@
+flowchart LR
+  customers(["Customers<br/>web browsers"])
+  partners(["~40 partner companies<br/>SFTP clients (unchanged)"])
+  dc[("Old datacentre<br/>5 VMs - until go-live")]
+  dev(["Engineers"])
+
+  subgraph gh["GitHub"]
+    repo["Repository<br/>protected main + reviews"]
+    actions["GitHub Actions<br/>validate - build once - deploy"]
+  end
+  entra["Microsoft Entra ID<br/>federated identities (OIDC)"]
+
+  subgraph region["Azure - North Europe  (all data stays in the EU)"]
+
+    subgraph platform["Platform subscription"]
+      subgraph hub["Hub VNet 10.0.0.0/22"]
+        fw["Azure Firewall<br/>egress allow-list - SFTP DNAT :22<br/>test to prod isolation"]
+        vpn["VPN Gateway<br/>site-to-site (migration)"]
+      end
+      acr["Container Registry (Premium)<br/>one image, promoted by digest"]
+      law["Log Analytics + Azure Monitor"]
+      tfstate["Terraform state<br/>Storage, Entra-only"]
+    end
+
+    subgraph prod["Production subscription - Spoke VNet 10.30.0.0/16"]
+      waf["Application Gateway + WAF v2<br/>TLS - OWASP rules - rate limit - autoscale"]
+      subgraph aksprod["AKS (private, 3 zones, Entra RBAC)"]
+        ilb["Internal ingress<br/>NGINX behind internal LB"]
+        web["Web pods<br/>HPA 6 to 30"]
+        sftp["SFTP pods (OpenSSH)<br/>partner users + host keys kept"]
+        batch["Nightly batch<br/>CronJob"]
+      end
+      files[("Azure Files NFS<br/>zone-redundant")]
+      sql[("Azure SQL Database<br/>zone-redundant - Entra-only<br/>private endpoint")]
+      kv["Key Vault<br/>private endpoint"]
+    end
+
+    subgraph test["Test subscription - Spoke VNet 10.20.0.0/16"]
+      testenv["Same modules, smaller scale<br/>WAF + AKS + SQL + Key Vault"]
+    end
+  end
+
+  subgraph dr["Azure - West Europe (EU DR region)"]
+    sqldr[("SQL failover group<br/>secondary - RPO ~5 s")]
+    acrdr["Registry geo-replica"]
+  end
+
+  customers -->|"HTTPS 443"| waf
+  waf -->|"HTTP, private"| ilb --> web
+  partners -->|"SFTP 22<br/>same host name"| fw
+  fw -->|"DNAT 22"| sftp
+  sftp --- files
+  batch --- files
+  web -->|"managed identity, no password"| sql
+  batch --> sql
+  web -.->|"workload identity"| kv
+  sql ==>|"async geo-replication"| sqldr
+  acr -. "replicate" .-> acrdr
+  dc <-->|"VPN: DB sync + SFTP sync"| vpn
+  vpn --- fw
+  aksprod -. "pull image by digest" .-> acr
+  aksprod -. "logs, metrics, traces" .-> law
+
+  dev --> repo --> actions
+  actions -. "OIDC token" .-> entra
+  entra -. "short-lived Azure token" .-> actions
+  actions -->|"push image"| acr
+  actions -->|"deploy: test, then approval, then prod"| aksprod
+  actions -.->|"terraform plan/apply"| tfstate
+  actions -->|"deploy"| testenv
